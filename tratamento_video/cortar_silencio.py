@@ -12,7 +12,11 @@ Fluxo:
                   o que fazer. Tambem da para editar o .cortes.txt a mao.
   3. cortar    -> gera o video sem os trechos CORTAR no lugar do original, que vai (com a lista
                   de cortes) para <pasta>/orig/. Se o video ja e H.264/AAC, corta sem reconverter
-                  (mesma qualidade); senao (WebM etc.) converte para H.264/AAC/MP4.
+                  (mesma qualidade); senao (WebM etc.) converte para H.264/AAC/MP4 numa passada
+                  so pelo arquivo. Se a conferencia do resultado falhar, tenta sozinho um plano B.
+
+Cada execucao grava um log em logs/log_AAAA-MM-DD_HH-MM-SS.txt (ao lado deste script) com o
+que apareceu na tela, as respostas dadas, os comandos do ffmpeg, avisos e tempos.
 
 Exemplos:
   python cortar_silencio.py calibrar "aula 07.mp4"
@@ -24,17 +28,30 @@ So usa a biblioteca padrao do Python e os programas ffmpeg/ffprobe (nao precisa 
 """
 
 import argparse
+import collections
+import glob
+import hashlib
 import json
+import logging
 import math
 import os
+import platform
 import re
+import shlex
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    import resource  # Linux/macOS: pico de memoria dos processos filhos (ffmpeg)
+except ImportError:  # pragma: no cover
+    resource = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "Telegram_topic_manager"))
 import video_tools  # noqa: E402  (mesmos parametros de conversao do ttm.py)
@@ -45,6 +62,8 @@ SUFIXO_CORTES = ".cortes.txt"
 PASTA_ORIGINAIS = "orig"                   # originais depois do corte
 ARQUIVO_CONFIG = ".cortar_silencio.json"   # mascara da tela, por pasta (curso)
 ARQUIVO_PREVIA = "mascara_tela.png"
+PASTA_LOGS = Path(__file__).resolve().parent / "logs"
+MAX_LOGS = 100           # logs mais antigos que isso sao apagados
 
 # ----- Deteccao de silencio
 JANELA = 0.25            # s: resolucao da medicao de volume
@@ -77,6 +96,17 @@ MASCARA_MAXIMA = 0.70    # ignorando mais que isso da tela, a analise nao e conf
 
 ACOES = ("CORTAR", "MANTER", "REVISAR")
 
+# ----- Corte com conversao
+# Taxas de quadros de saida que dividem 48000: assim 1 quadro = numero inteiro de amostras de
+# audio, e video e audio sao cortados exatamente nos mesmos instantes (sem deriva).
+TAXAS_SAIDA = (10, 12, 15, 20, 24, 25, 30, 40, 48, 50, 60)
+TAXA_AUDIO = 48000
+
+# ----- Diagnostico do arquivo
+SALTO_PARA_TRAS = 1.0    # s: timestamp que volta mais que isso e defeito (B-frames voltam menos)
+BURACO_AUDIO = 2.0       # s sem pacotes de audio no meio da gravacao
+DIFERENCA_FIM = 2.0      # s entre o fim do video e o fim do audio
+
 # ----- Players: (nome, executavel, id flatpak). A ordem e a de preferencia.
 PLAYERS = [
     ("mpv", "mpv", "io.mpv.Mpv"),
@@ -84,6 +114,151 @@ PLAYERS = [
     ("mplayer", "mplayer", None),
     ("ffplay", "ffplay", None),
 ]
+
+
+# ===== Log =====
+
+log = logging.getLogger("cortar_silencio")
+ESTADO_LOG = {"arquivo": None, "problemas": 0}
+
+
+class _ContaProblemas(logging.Handler):
+    def emit(self, registro):
+        if registro.levelno >= logging.WARNING:
+            ESTADO_LOG["problemas"] += 1
+
+
+class _Espelho:
+    """Copia para o log o que aparece na tela. Barras de progresso (\\r) entram so com o estado final."""
+
+    def __init__(self, original):
+        self.original = original
+        self.pendente = ""
+
+    def write(self, texto):
+        self.original.write(texto)
+        self.pendente += texto
+        while "\n" in self.pendente:
+            linha, self.pendente = self.pendente.split("\n", 1)
+            linha = linha.rsplit("\r", 1)[-1].rstrip()
+            if linha.strip():
+                log.info("tela | %s", linha)
+        if "\r" in self.pendente:
+            self.pendente = self.pendente.rsplit("\r", 1)[-1]
+        return len(texto)
+
+    def flush(self):
+        self.original.flush()
+
+    def __getattr__(self, nome):
+        # fileno, isatty, encoding...: o input() continua usando o terminal de verdade.
+        return getattr(self.original, nome)
+
+
+def iniciar_log():
+    """Cria logs/log_AAAA-MM-DD_HH-MM-SS.txt. Sem permissao de escrita, segue sem log."""
+    try:
+        PASTA_LOGS.mkdir(parents=True, exist_ok=True)
+        carimbo = time.strftime("%Y-%m-%d_%H-%M-%S")
+        caminho = PASTA_LOGS / f"log_{carimbo}.txt"
+        extra = 2
+        while caminho.exists():
+            caminho = PASTA_LOGS / f"log_{carimbo}_{extra}.txt"
+            extra += 1
+        arquivo = logging.FileHandler(caminho, encoding="utf-8")
+    except OSError as erro:
+        print(f"[aviso] log desativado: nao foi possivel escrever em {PASTA_LOGS} ({erro})")
+        return None
+    arquivo.setFormatter(
+        logging.Formatter("%(asctime)s.%(msecs)03d %(levelname)-7s [%(name)s] %(message)s", "%H:%M:%S")
+    )
+    raiz = logging.getLogger()
+    raiz.setLevel(logging.DEBUG)
+    raiz.addHandler(arquivo)
+    raiz.addHandler(_ContaProblemas())
+    ESTADO_LOG["arquivo"] = caminho
+    sys.stdout = _Espelho(sys.stdout)
+    antigos = sorted(PASTA_LOGS.glob("log_*.txt"), key=lambda item: item.stat().st_mtime)
+    for antigo in antigos[:-MAX_LOGS]:
+        try:
+            antigo.unlink()
+        except OSError:
+            pass
+    return caminho
+
+
+def _versao_git(pasta):
+    if not shutil.which("git"):
+        return "-"
+    try:
+        resultado = subprocess.run(["git", "-C", str(pasta), "describe", "--always", "--dirty"],
+                                   capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return "-"
+    return resultado.stdout.strip() or "-"
+
+
+def _memoria():
+    try:
+        dados = dict(
+            linha.split(":", 1) for linha in Path("/proc/meminfo").read_text().splitlines() if ":" in linha
+        )
+        total = int(dados["MemTotal"].split()[0]) / 1024 ** 2
+        livre = int(dados["MemAvailable"].split()[0]) / 1024 ** 2
+        return f"{total:.1f} GB, {livre:.1f} GB disponiveis"
+    except (OSError, KeyError, ValueError):
+        return "?"
+
+
+def registrar_ambiente(args):
+    script = Path(__file__).resolve()
+    try:
+        assinatura = hashlib.sha1(script.read_bytes()).hexdigest()[:10]
+    except OSError:
+        assinatura = "?"
+    log.info("===== cortar_silencio.py %s =====", args.comando)
+    log.info("comando: %s", shlex.join(sys.argv))
+    log.info("pasta atual: %s", Path.cwd())
+    log.info("opcoes: %s", {chave: valor for chave, valor in vars(args).items() if chave != "func"})
+    log.info("script: %s (sha1 %s, git %s)", script, assinatura, _versao_git(script.parent))
+    log.info("python %s | %s | %s CPUs | memoria %s",
+             platform.python_version(), platform.platform(), os.cpu_count(), _memoria())
+    for programa in ("ffmpeg", "ffprobe"):
+        caminho = shutil.which(programa)
+        versao = "nao encontrado"
+        if caminho:
+            resultado = subprocess.run([caminho, "-version"], capture_output=True, text=True, errors="replace")
+            versao = (resultado.stdout.splitlines() or ["?"])[0]
+        log.info("%s: %s (%s)", programa, caminho, versao)
+    if os.environ.get("CORTAR_SILENCIO_PLAYER"):
+        log.info("CORTAR_SILENCIO_PLAYER=%s", os.environ["CORTAR_SILENCIO_PLAYER"])
+
+
+def rodar(comando, binario=False):
+    """subprocess.run que registra no log o comando, o tempo e (se falhar) o erro."""
+    comando = [str(parte) for parte in comando]
+    inicio = time.monotonic()
+    if binario:
+        resultado = subprocess.run(comando, capture_output=True)
+        erro = resultado.stderr.decode("utf-8", "replace")
+    else:
+        resultado = subprocess.run(comando, capture_output=True, text=True, errors="replace")
+        erro = resultado.stderr
+    decorrido = time.monotonic() - inicio
+    if resultado.returncode == 0:
+        log.debug("[%.1fs] %s", decorrido, shlex.join(comando))
+    else:
+        log.warning("[%.1fs, codigo %s] %s", decorrido, resultado.returncode, shlex.join(comando))
+        if erro.strip():
+            log.warning("  stderr: %s", erro.strip()[-1500:])
+    return resultado
+
+
+def pico_memoria_filhos():
+    """Maior uso de memoria entre os processos filhos ja encerrados, em MB."""
+    if resource is None:
+        return 0.0
+    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
 
 
 # ===== Utilidades =====
@@ -128,15 +303,16 @@ def ler_tempo(texto):
 
 def perguntar(texto, padrao=""):
     resposta = input(texto).strip()
+    log.info("pergunta: %r -> resposta: %r%s", texto.strip(), resposta, "" if resposta else f" (padrao {padrao!r})")
     return resposta or padrao
 
 
 def sim_nao(texto, padrao=False):
     sufixo = " [S/n]: " if padrao else " [s/N]: "
     resposta = input(texto + sufixo).strip().lower()
-    if not resposta:
-        return padrao
-    return resposta in {"s", "sim", "y", "yes"}
+    escolha = padrao if not resposta else resposta in {"s", "sim", "y", "yes"}
+    log.info("pergunta: %r -> resposta: %r (%s)", texto.strip(), resposta, "sim" if escolha else "nao")
+    return escolha
 
 
 def arquivo_cortes(video):
@@ -172,10 +348,9 @@ def coletar_videos(argumentos):
 
 
 def faixas_audio(video):
-    resultado = subprocess.run(
+    resultado = rodar(
         ["ffprobe", "-v", "error", "-select_streams", "a",
-         "-show_entries", "stream=index,codec_name,channels:stream_tags=language,title", "-of", "json", str(video)],
-        capture_output=True, text=True,
+         "-show_entries", "stream=index,codec_name,channels:stream_tags=language,title", "-of", "json", video],
     )
     if resultado.returncode != 0:
         raise RuntimeError(resultado.stderr.strip() or "ffprobe falhou")
@@ -186,7 +361,157 @@ def ler_video(video):
     info = video_tools.probe(video)
     if info is None or not info.duration:
         raise RuntimeError("nao foi possivel ler o video (ou a duracao)")
+    log.info("video %s: %s | container %s | %s", video.name, video_tools.summary_line(info),
+             ",".join(sorted(info.format_names)), fmt_tempo(info.duration))
     return info
+
+
+# ===== Diagnostico do arquivo =====
+
+@dataclass
+class Diagnostico:
+    tamanhos: list = field(default_factory=list)   # (tempo, largura, altura) a cada mudanca de tamanho
+    faixas: dict = field(default_factory=dict)      # rotulo -> estatisticas dos pacotes da faixa
+    alertas: list = field(default_factory=list)
+
+    @property
+    def muda_tamanho(self):
+        return len(self.tamanhos) > 1
+
+    @property
+    def video_fora_de_ordem(self):
+        return any(faixa["para_tras"] for faixa in self.faixas.values() if faixa["tipo"] == "video")
+
+    def fim_util(self):
+        """Fim do trecho que tem video E audio (o menor dos fins das faixas)."""
+        fins = [faixa["fim"] + faixa["passo"] for faixa in self.faixas.values()
+                if faixa["n"] and faixa["tipo"] in ("video", "audio")]
+        return min(fins) if fins else None
+
+
+def _campos(linha):
+    return dict(item.partition("=")[::2] for item in linha.strip().split("|") if "=" in item)
+
+
+def _numero(texto):
+    try:
+        return float(texto)
+    except (TypeError, ValueError):
+        return None
+
+
+def diagnosticar(video):
+    """Le o arquivo sem decodificar (so os keyframes) atras do que costuma quebrar um corte:
+    resolucao que muda no meio (troca de janela/tela compartilhada), timestamps que voltam,
+    buracos no audio e video/audio terminando em tempos diferentes."""
+    inicio = time.monotonic()
+    diag = Diagnostico()
+    print("  diagnostico do arquivo (resolucao e timestamps)...", flush=True)
+
+    resultado = rodar(["ffprobe", "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
+                       "-show_entries", "frame=pts_time,best_effort_timestamp_time,width,height",
+                       "-of", "compact=p=0", video])
+    for linha in resultado.stdout.splitlines():
+        campos = _campos(linha)
+        try:
+            largura, altura = int(campos["width"]), int(campos["height"])
+        except (KeyError, ValueError):
+            continue
+        tempo = _numero(campos.get("pts_time"))
+        if tempo is None:
+            tempo = _numero(campos.get("best_effort_timestamp_time")) or 0.0
+        if not diag.tamanhos or diag.tamanhos[-1][1:] != (largura, altura):
+            diag.tamanhos.append((tempo, largura, altura))
+
+    tipos = {}
+    for linha in rodar(["ffprobe", "-v", "error", "-show_entries", "stream=index,codec_type",
+                        "-of", "compact=p=0", video]).stdout.splitlines():
+        campos = _campos(linha)
+        if campos.get("index", "").isdigit():
+            tipos[campos["index"]] = campos.get("codec_type", "?")
+    contagem_tipos = collections.Counter(tipos.values())
+
+    def rotulo(indice):
+        tipo = tipos.get(indice, "?")
+        return tipo if contagem_tipos[tipo] == 1 else f"{tipo} #{indice}"
+
+    estatisticas = {}
+    with tempfile.TemporaryFile() as erros:
+        processo = subprocess.Popen(
+            ["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time",
+             "-of", "compact=p=0", str(video)],
+            stdout=subprocess.PIPE, stderr=erros, text=True, errors="replace",
+        )
+        for linha in processo.stdout:
+            campos = _campos(linha)
+            indice = campos.get("stream_index")
+            tempo = _numero(campos.get("dts_time"))
+            if tempo is None:
+                tempo = _numero(campos.get("pts_time"))
+            if indice is None or tempo is None:
+                continue
+            faixa = estatisticas.get(indice)
+            if faixa is None:
+                faixa = estatisticas[indice] = {
+                    "tipo": tipos.get(indice, "?"), "n": 0, "inicio": tempo, "fim": tempo, "ultimo": None,
+                    "passo": 0.0, "para_tras": 0, "maior_recuo": 0.0, "recuo_em": 0.0,
+                    "maior_buraco": 0.0, "buraco_em": 0.0,
+                }
+            faixa["n"] += 1
+            faixa["passo"] = _numero(campos.get("duration_time")) or faixa["passo"]
+            anterior = faixa["ultimo"]
+            if anterior is not None:
+                diferenca = tempo - anterior
+                if diferenca < -SALTO_PARA_TRAS:
+                    faixa["para_tras"] += 1
+                    if -diferenca > faixa["maior_recuo"]:
+                        faixa["maior_recuo"], faixa["recuo_em"] = -diferenca, anterior
+                elif diferenca > faixa["maior_buraco"]:
+                    faixa["maior_buraco"], faixa["buraco_em"] = diferenca, anterior
+            faixa["ultimo"] = tempo
+            faixa["inicio"] = min(faixa["inicio"], tempo)
+            faixa["fim"] = max(faixa["fim"], tempo)
+        processo.wait()
+        erros.seek(0)
+        mensagens = erros.read().decode("utf-8", "replace").strip()
+    if mensagens:
+        log.warning("ffprobe (pacotes) avisou: %s", mensagens[-1500:])
+    diag.faixas = {rotulo(indice): faixa for indice, faixa in sorted(estatisticas.items())}
+
+    if diag.muda_tamanho:
+        trocas = ", ".join(f"{fmt_tempo(tempo)} {largura}x{altura}" for tempo, largura, altura in diag.tamanhos[1:4])
+        mais = " ..." if len(diag.tamanhos) > 4 else ""
+        diag.alertas.append(
+            f"a resolucao muda {len(diag.tamanhos) - 1}x durante a gravacao (comeca em "
+            f"{diag.tamanhos[0][1]}x{diag.tamanhos[0][2]}; depois {trocas}{mais}). "
+            "O corte usa um tamanho fixo, com faixas pretas onde precisar."
+        )
+    for nome, faixa in diag.faixas.items():
+        if faixa["para_tras"]:
+            diag.alertas.append(
+                f"{nome}: o tempo volta para tras {faixa['para_tras']}x (maior recuo "
+                f"{faixa['maior_recuo']:.1f} s em {fmt_tempo(faixa['recuo_em'])})"
+            )
+        if faixa["tipo"] == "audio" and faixa["maior_buraco"] > BURACO_AUDIO:
+            diag.alertas.append(
+                f"{nome}: {faixa['maior_buraco']:.1f} s sem audio a partir de {fmt_tempo(faixa['buraco_em'])} "
+                "(o corte preenche com silencio)"
+            )
+    fins = {nome: faixa["fim"] for nome, faixa in diag.faixas.items() if faixa["tipo"] in ("video", "audio")}
+    if len(fins) > 1 and max(fins.values()) - min(fins.values()) > DIFERENCA_FIM:
+        descricao = ", ".join(f"{nome} {fmt_tempo(fim)}" for nome, fim in fins.items())
+        diag.alertas.append(f"as faixas terminam em tempos diferentes ({descricao}); o corte vai ate a menor")
+
+    log.info("diagnostico em %.1f s: tamanhos %s", time.monotonic() - inicio,
+             [(fmt_tempo(tempo), f"{largura}x{altura}") for tempo, largura, altura in diag.tamanhos[:20]])
+    for nome, faixa in diag.faixas.items():
+        log.info("  faixa %s: %d pacotes, %s a %s, recuos %d (maior %.2f s), maior intervalo %.2f s em %s",
+                 nome, faixa["n"], fmt_tempo(faixa["inicio"]), fmt_tempo(faixa["fim"]), faixa["para_tras"],
+                 faixa["maior_recuo"], faixa["maior_buraco"], fmt_tempo(faixa["buraco_em"]))
+    for alerta in diag.alertas:
+        log.warning("diagnostico: %s", alerta)
+        print(f"  [diagnostico] {alerta}")
+    return diag
 
 
 # ===== 1. Volume e silencio =====
@@ -199,11 +524,11 @@ def medir_volume(video, faixa):
         "astats=metadata=1:reset=1:measure_overall=RMS_level:measure_perchannel=none,"
         "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=-"
     )
-    processo = subprocess.Popen(
-        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(video),
-         "-map", f"0:a:{faixa}", "-vn", "-sn", "-dn", "-af", filtro, "-f", "null", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    comando = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(video),
+               "-map", f"0:a:{faixa}", "-vn", "-sn", "-dn", "-af", filtro, "-f", "null", "-"]
+    log.debug("medindo volume: %s", shlex.join(comando))
+    inicio = time.monotonic()
+    processo = subprocess.Popen(comando, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     niveis = []
     tempo = None
     for linha in processo.stdout:
@@ -216,8 +541,13 @@ def medir_volume(video, faixa):
             niveis.append((tempo, -120.0 if "inf" in valor else max(float(valor), -120.0)))
     erro = processo.stderr.read()
     processo.wait()
+    log.info("volume da faixa %d: %d medidas (ate %s) em %.0f s, codigo %s", faixa + 1, len(niveis),
+             fmt_tempo(niveis[-1][0]) if niveis else "-", time.monotonic() - inicio, processo.returncode)
     if processo.returncode != 0:
+        log.error("  stderr: %s", erro.strip()[-1500:])
         raise RuntimeError(erro.strip()[-300:] or "ffmpeg falhou ao medir o volume")
+    if erro.strip():
+        log.warning("  ffmpeg avisou ao medir o volume: %s", erro.strip()[-1500:])
     return niveis
 
 
@@ -335,11 +665,11 @@ def amostrar_grade(video, inicio, duracao):
         f"fps=1/{AMOSTRA_TELA},scale=640:360,format=gray,tblend=all_mode=difference,"
         + _binarizar_para_grade()
     )
-    resultado = subprocess.run(
+    resultado = rodar(
         ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-         "-ss", f"{inicio:.3f}", "-t", f"{duracao:.3f}", "-i", str(video),
+         "-ss", f"{inicio:.3f}", "-t", f"{duracao:.3f}", "-i", video,
          "-map", "0:v:0", "-an", "-sn", "-vf", filtro, "-f", "rawvideo", "-pix_fmt", "gray16le", "-"],
-        capture_output=True,
+        binario=True,
     )
     return _ler_grades(resultado.stdout) if resultado.returncode == 0 else []
 
@@ -505,10 +835,9 @@ def gerar_previa(video, mascara, momento, destino):
         for celula in sorted(mascara)
     )
     filtro = f"scale=1280:-2{caixas},drawgrid=w=iw/{colunas}:h=ih/{linhas}:t=1:c=white@0.7"
-    resultado = subprocess.run(
+    resultado = rodar(
         ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{momento:.3f}",
-         "-i", str(video), "-frames:v", "1", "-vf", filtro, str(destino)],
-        capture_output=True, text=True,
+         "-i", video, "-frames:v", "1", "-vf", filtro, destino],
     )
     if resultado.returncode != 0:
         raise RuntimeError(resultado.stderr.strip()[-300:] or "ffmpeg falhou ao gerar a previa")
@@ -688,6 +1017,7 @@ def detectar_video(video, args):
     faixas = faixas_audio(video)
     if not faixas:
         raise RuntimeError("o video nao tem audio")
+    diag = diagnosticar(video)
     if args.faixa is not None:
         if not 1 <= args.faixa <= len(faixas):
             raise RuntimeError(f"--faixa {args.faixa}: o video tem {len(faixas)} faixa(s) de audio")
@@ -700,7 +1030,7 @@ def detectar_video(video, args):
     # (ex.: microfone em silencio, mas o som do software da demonstracao tocando nao e pausa).
     janelas = math.ceil(duracao / JANELA)
     mascara_audio = None
-    cabecalho = []
+    cabecalho = [f"arquivo: {alerta}" for alerta in diag.alertas]
     for faixa in escolhidas:
         print(f"  medindo o volume da faixa {faixa + 1}...", flush=True)
         niveis = medir_volume(video, faixa)
@@ -764,6 +1094,9 @@ def detectar_video(video, args):
     if not trechos:
         print(f"  Nenhuma pausa de {args.minimo:g} s ou mais.")
     escrever_cortes(destino, video, duracao, cabecalho, trechos)
+    for trecho in trechos:
+        log.info("pausa %s - %s (%s): %s, tela %s %s", fmt_tempo(trecho.inicio), fmt_tempo(trecho.fim),
+                 fmt_duracao(trecho.duracao), trecho.acao, trecho.tela, trecho.nota)
     cortar_total = sum(trecho.duracao for trecho in trechos if trecho.acao == "CORTAR")
     revisar_lista = [trecho for trecho in trechos if trecho.acao == "REVISAR"]
     print(
@@ -801,7 +1134,10 @@ def analisar_pausas(video, duracao, trechos, args, cabecalho):
         print(f"\r  tela: {numero}/{len(trechos)}", end="", flush=True)
         tela = analisar_tela(video, trecho.inicio, trecho.fim, mascara)
         if tela is None:
+            log.warning("tela nao analisada em %s - %s (sem quadros lidos)", fmt_tempo(trecho.inicio), fmt_tempo(trecho.fim))
             continue
+        log.debug("tela %s - %s: atividade %.0f%%, movimento %.0f%%, onde %r",
+                  fmt_tempo(trecho.inicio), fmt_tempo(trecho.fim), tela.atividade, tela.movimento, tela.onde)
         trecho.tela = tela.rotulo()
         if tela.categoria != "parada" and tela.onde:
             trecho.nota = "; ".join(parte for parte in (trecho.nota, f"mudou: {tela.onde}") if parte)
@@ -825,9 +1161,12 @@ def encontrar_player(preferido=None):
     candidatos = [item for item in PLAYERS if not preferido or item[0] == preferido]
     for nome, executavel, flatpak in candidatos:
         if shutil.which(executavel):
+            log.info("player: %s (%s)", nome, shutil.which(executavel))
             return nome, [executavel]
         if _flatpak_instalado(flatpak):
+            log.info("player: %s (flatpak %s)", nome, flatpak)
             return nome, ["flatpak", "run", flatpak]
+    log.info("player: nenhum de %s encontrado; usando o padrao do sistema", [item[0] for item in candidatos])
     if preferido and preferido != "sistema":
         print(f"[aviso] player '{preferido}' nao encontrado; usando o player padrao do sistema.")
     return "sistema", None
@@ -857,14 +1196,22 @@ def tocar(player, video, inicio, fim, contexto):
         print(f"  Abrindo no player padrao. Avance ate {fmt_tempo(comeco)} (a pausa vai ate {fmt_tempo(fim)}).")
         if not abrir_arquivo(video):
             print("  [aviso] nao foi possivel abrir um player; confira os tempos manualmente.")
-        input("  Enter quando terminar de assistir... ")
+        perguntar("  Enter quando terminar de assistir... ")
         return
     titulo = f"{video.name}  {fmt_tempo(inicio)} - {fmt_tempo(fim)}"
     comando = comando_player(nome, prefixo, video, comeco, fim + contexto, titulo)
+    log.info("abrindo o player: %s", shlex.join(str(parte) for parte in comando))
+    inicio_player = time.monotonic()
     try:
-        subprocess.run(comando, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        resultado = subprocess.run(comando, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True, errors="replace")
     except OSError as erro:
+        log.error("player nao abriu: %s", erro)
         print(f"  [erro] nao foi possivel abrir o {nome}: {erro}")
+        return
+    log.info("player fechado apos %.0f s (codigo %s)", time.monotonic() - inicio_player, resultado.returncode)
+    if resultado.returncode != 0 and resultado.stderr.strip():
+        log.warning("  player avisou: %s", resultado.stderr.strip()[-800:])
 
 
 def fotos_da_pausa(video, inicio, fim, destino, quantidade=6):
@@ -873,14 +1220,16 @@ def fotos_da_pausa(video, inicio, fim, destino, quantidade=6):
     entradas = []
     for numero in range(quantidade):
         entradas += ["-ss", f"{inicio + passo * (numero + 0.5):.3f}", "-i", str(video)]
-    rotulos = "".join(f"[{numero}:v:0]scale=640:-2,setsar=1[f{numero}];" for numero in range(quantidade))
+    rotulos = "".join(
+        f"[{numero}:v:0]scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,"
+        f"setsar=1[f{numero}];" for numero in range(quantidade)
+    )
     juntos = "".join(f"[f{numero}]" for numero in range(quantidade))
     layout = "0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0"
-    resultado = subprocess.run(
+    resultado = rodar(
         ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *entradas,
          "-filter_complex", f"{rotulos}{juntos}xstack=inputs={quantidade}:layout={layout}[o]",
-         "-map", "[o]", "-frames:v", "1", "-q:v", "4", str(destino)],
-        capture_output=True, text=True,
+         "-map", "[o]", "-frames:v", "1", "-q:v", "4", destino],
     )
     if resultado.returncode != 0:
         raise RuntimeError(resultado.stderr.strip()[-300:] or "ffmpeg falhou")
@@ -911,6 +1260,8 @@ def revisar(args):
         categoria = trecho.tela.split(":")[0]
         if categoria in em_lote:
             trecho.acao = em_lote[categoria]
+            log.info("decisao em lote: %s - %s (tela %s) -> %s",
+                     fmt_tempo(trecho.inicio), fmt_tempo(trecho.fim), trecho.tela, trecho.acao)
             print(f"[{numero}/{len(pendentes)}] {fmt_tempo(trecho.inicio)} ({fmt_duracao(trecho.duracao)}, "
                   f"tela {trecho.tela}): {trecho.acao} (em lote)")
             regravar(lista, video, duracao, cabecalho, trechos)
@@ -952,6 +1303,8 @@ def revisar(args):
                     fim = ler_tempo(novo_fim) if novo_fim else trecho.fim
                     if fim <= inicio:
                         raise ValueError("fim antes do inicio")
+                    log.info("ajuste: %s - %s -> %s - %s", fmt_tempo(trecho.inicio), fmt_tempo(trecho.fim),
+                             fmt_tempo(inicio), fmt_tempo(fim))
                     trecho.inicio, trecho.fim = inicio, fim
                 except ValueError as erro:
                     print(f"  [erro] {erro}")
@@ -962,6 +1315,8 @@ def revisar(args):
                 return
             elif resposta != "p":
                 continue
+            log.info("decisao: %s - %s (tela %s) -> %s", fmt_tempo(trecho.inicio), fmt_tempo(trecho.fim),
+                     trecho.tela, trecho.acao if resposta != "p" else f"pulada ({trecho.acao})")
             # Salva a cada decisao: sair no meio nao perde o que ja foi revisado.
             regravar(lista, video, duracao, cabecalho, trechos)
             break
@@ -985,27 +1340,30 @@ def trechos_mantidos(cortes, duracao):
     return [(inicio, fim) for inicio, fim in mantidos if fim - inicio >= 0.5]
 
 
-def escolher_modo(relatorio, pedido):
+def escolher_modo(relatorio, pedido, diag):
     """'copia' (sem perda) quando o video ja serve para o Telegram; 'converter' quando precisa."""
     motivos = relatorio.problems + relatorio.suggestions
     precisa = relatorio.reencode_video or relatorio.reencode_audio
+    if pedido in ("converter", "normalizar"):
+        return pedido, f"pedido com --modo {pedido}"
     if pedido == "copia":
-        if precisa:
+        if precisa or diag.muda_tamanho:
             print("[aviso] --modo copia num video que precisaria de conversao: "
                   "o resultado pode nao tocar bem no Telegram.")
         return "copia", "pedido com --modo copia"
-    if pedido == "converter":
-        return "converter", "pedido com --modo converter"
     if precisa:
         return "converter", "; ".join(motivos) or "formato nao compativel"
+    if diag.muda_tamanho:
+        return "converter", "a resolucao muda durante o video (copiar sem reconverter geraria um MP4 instavel)"
+    if diag.video_fora_de_ordem:
+        return "converter", "os timestamps do video voltam no tempo"
     return "copia", "ja e H.264 + AAC, adequado para o Telegram"
 
 
 def keyframes_video(video):
-    resultado = subprocess.run(
+    resultado = rodar(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(video)],
-        capture_output=True, text=True,
+         "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", video],
     )
     tempos = []
     for linha in resultado.stdout.splitlines():
@@ -1035,26 +1393,27 @@ def planejar_copia(mantidos, keyframes):
 
 
 def _rodar(comando, erro):
-    resultado = subprocess.run(comando, capture_output=True, text=True)
+    resultado = rodar(comando)
     if resultado.returncode != 0:
         raise RuntimeError(f"{erro}: {resultado.stderr.strip()[-300:]}")
 
 
 def cortar_copiando(video, plano, faixa, destino):
     """Corta com -c copy: mesma qualidade e tamanho proporcional ao original."""
-    pasta = destino.parent
     partes = []
-    lista = pasta / f".{destino.stem}.partes.txt"
+    lista = destino.with_name(destino.name + ".partes.txt")
+    log.info("corte por copia de %s em %d trecho(s): %s", video.name, len(plano),
+             [(fmt_tempo(inicio), fmt_tempo(fim)) for inicio, fim in plano])
     try:
         for numero, (inicio, fim) in enumerate(plano, start=1):
             print(f"\r  copiando trecho {numero}/{len(plano)}", end="", flush=True)
-            parte = pasta / f".{destino.stem}.parte{numero:03d}.mp4"
+            parte = destino.with_name(destino.name + f".parte{numero:03d}.mp4")
             partes.append(parte)
             busca = ["-ss", f"{inicio + 0.001:.3f}"] if inicio > 0 else []
             _rodar(
-                ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *busca, "-i", str(video),
+                ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *busca, "-i", video,
                  "-t", f"{fim - inicio:.3f}", "-map", "0:v:0", "-map", f"0:a:{faixa}?", "-c", "copy",
-                 "-avoid_negative_ts", "make_zero", "-f", "mp4", str(parte)],
+                 "-avoid_negative_ts", "make_zero", "-f", "mp4", parte],
                 "ffmpeg falhou ao copiar um trecho",
             )
         print()
@@ -1065,8 +1424,8 @@ def cortar_copiando(video, plano, faixa, destino):
         print("  juntando os trechos...", flush=True)
         _rodar(
             ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-             "-i", str(lista), "-map", "0", "-c", "copy", "-map_metadata", "-1",
-             "-movflags", "+faststart", "-f", "mp4", str(destino)],
+             "-i", lista, "-map", "0", "-c", "copy", "-map_metadata", "-1",
+             "-movflags", "+faststart", "-f", "mp4", destino],
             "ffmpeg falhou ao juntar os trechos",
         )
     finally:
@@ -1076,9 +1435,8 @@ def cortar_copiando(video, plano, faixa, destino):
 
 
 def duracoes_faixas(video):
-    resultado = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "csv=p=0", str(video)],
-        capture_output=True, text=True,
+    resultado = rodar(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "csv=p=0", video],
     )
     duracoes = {}
     for linha in resultado.stdout.splitlines():
@@ -1091,48 +1449,175 @@ def duracoes_faixas(video):
     return duracoes
 
 
-def cortar_convertendo(video, info, relatorio, mantidos, faixa, destino, duracao_final):
-    """Reconverte so os trechos mantidos. Cada trecho e recortado a parte (trim/atrim) e o
-    filtro concat realinha audio e video no inicio de cada um: o erro fica em 1 quadro e nao
-    se acumula de um corte para o outro (com select/aselect num video de taxa variavel,
-    3 cortes ja davam 175 ms de atraso)."""
-    roteiro = destino.with_name(f".{destino.stem}.filtro.txt")
-    fps = video_tools.output_fps(info)
-    filtros = [filtro for filtro in relatorio.video_filters if not filtro.startswith("fps=")]
-    if not any(filtro.startswith("scale=") for filtro in filtros):
-        filtros.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")  # H.264 yuv420p exige dimensoes pares
-    extras = "".join(f",{filtro}" for filtro in filtros)
-    tem_audio = info.audio_streams > 0
-    quantidade = len(mantidos)
-    linhas = [f"[0:v:0]fps={fps}{extras},split={quantidade}" + "".join(f"[v{n}]" for n in range(quantidade))]
-    if tem_audio:
-        linhas.append(f"[0:a:{faixa}]asplit={quantidade}" + "".join(f"[a{n}]" for n in range(quantidade)))
-    juntar = ""
-    for numero, (inicio, fim) in enumerate(mantidos):
-        # Desloca pelo tempo exato do corte (nao pelo 1o quadro): preserva a fracao de quadro.
-        linhas.append(f"[v{numero}]trim=start={inicio:.6f}:end={fim:.6f},setpts=PTS-{inicio:.6f}/TB[vt{numero}]")
-        juntar += f"[vt{numero}]"
-        if tem_audio:
-            linhas.append(f"[a{numero}]atrim=start={inicio:.6f}:end={fim:.6f},asetpts=PTS-{inicio:.6f}/TB[at{numero}]")
-            juntar += f"[at{numero}]"
-    saidas = "[v][a]" if tem_audio else "[v]"
-    linhas.append(f"{juntar}concat=n={quantidade}:v=1:a={1 if tem_audio else 0}{saidas}")
-    roteiro.write_text(";\n".join(linhas), encoding="utf-8")
+def executar_ffmpeg(comando, duracao, rotulo):
+    """Roda o ffmpeg com barra de progresso. Guarda no log o comando, o progresso a cada minuto,
+    os avisos do ffmpeg (agrupados) e o pico de memoria. Devolve o tempo de saida atingido."""
+    comando = [str(parte) for parte in comando]
+    comando[1:1] = ["-progress", "pipe:1", "-nostats", "-loglevel", "warning"]
+    log.info("ffmpeg [%s], %s esperados: %s", rotulo, fmt_tempo(duracao), shlex.join(comando))
+    contagem = collections.Counter()
+    exemplos = {}
+    ultimas = collections.deque(maxlen=20)
+    processo = subprocess.Popen(comando, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, errors="replace")
+
+    def drenar_erros():
+        # Em thread: com muitos avisos o ffmpeg travaria esperando alguem ler o stderr.
+        for linha in processo.stderr:
+            linha = linha.rstrip()
+            if not linha:
+                continue
+            ultimas.append(linha)
+            chave = re.sub(r"0x[0-9a-f]+|-?\d+(\.\d+)?", "#", linha)
+            contagem[chave] += 1
+            exemplos.setdefault(chave, linha)
+
+    leitor = threading.Thread(target=drenar_erros, daemon=True)
+    leitor.start()
+    inicio = time.monotonic()
+    proximo_registro = inicio + 60
+    feito = 0.0
+    try:
+        for linha in processo.stdout:
+            chave, _, valor = linha.strip().partition("=")
+            if chave != "out_time_us" or not valor.isdigit():
+                continue
+            feito = int(valor) / 1e6
+            decorrido = time.monotonic() - inicio
+            if duracao:
+                velocidade = feito / decorrido if decorrido else 0
+                resta = (duracao - feito) / velocidade if velocidade else 0
+                print(f"\r  {rotulo}: {min(feito * 100 / duracao, 100):5.1f}%  ({velocidade:.1f}x, "
+                      f"faltam ~{video_tools.format_duration(resta)})  ", end="", flush=True)
+            if time.monotonic() >= proximo_registro:
+                log.debug("  progresso [%s]: %s de %s em %.0f s", rotulo, fmt_tempo(feito), fmt_tempo(duracao), decorrido)
+                proximo_registro += 60
+        processo.wait()
+    except BaseException:
+        # Ctrl+C ou erro: nao deixa o ffmpeg rodando.
+        processo.kill()
+        processo.wait()
+        log.warning("ffmpeg [%s] interrompido com %s de saida", rotulo, fmt_tempo(feito))
+        raise
+    finally:
+        print()
+        leitor.join(timeout=5)
+    nivel = logging.INFO if processo.returncode == 0 else logging.ERROR
+    log.log(nivel, "ffmpeg [%s] terminou: codigo %s, %s de saida em %.0f s; pico de memoria dos filhos %.0f MB",
+            rotulo, processo.returncode, fmt_tempo(feito), time.monotonic() - inicio, pico_memoria_filhos())
+    for chave, quantidade in contagem.most_common(25):
+        log.warning("  ffmpeg avisou %dx: %s", quantidade, exemplos[chave])
+    if processo.returncode != 0:
+        raise RuntimeError(f"ffmpeg falhou (codigo {processo.returncode}): "
+                           f"{ultimas[-1] if ultimas else 'sem mensagem'}")
+    if duracao and feito < duracao * 0.98 - 1:
+        log.error("ffmpeg [%s] terminou sem erro, mas so produziu %s de %s", rotulo, fmt_tempo(feito), fmt_tempo(duracao))
+    return feito
+
+
+def parametros_de_corte(info, diag):
+    """Taxa de quadros e tamanho fixos do resultado convertido."""
+    taxa = float(video_tools.output_fps(info))
+    taxa = min(TAXAS_SAIDA, key=lambda candidata: (abs(candidata - taxa), -candidata))
+    largura, altura = info.width, info.height
+    if diag.muda_tamanho:
+        # O maior tamanho que aparece: o resto ganha faixas pretas em vez de ser esticado.
+        _, maior_l, maior_a = max(diag.tamanhos, key=lambda item: item[1] * item[2])
+        if (info.width < info.height) != (maior_l < maior_a):  # video com marca de rotacao
+            maior_l, maior_a = maior_a, maior_l
+        largura, altura = maior_l, maior_a
+    curto = min(largura, altura)
+    if curto > video_tools.MAX_SHORT_SIDE:
+        fator = video_tools.MAX_SHORT_SIDE / curto
+        largura, altura = round(largura * fator), round(altura * fator)
+    return taxa, (largura // 2 * 2, altura // 2 * 2)
+
+
+def quadros_mantidos(mantidos, taxa):
+    """Trechos mantidos em numero de quadros [a, b) na grade da taxa de saida."""
+    quadros = []
+    for inicio, fim in mantidos:
+        a, b = round(inicio * taxa), round(fim * taxa)
+        if b > a:
+            quadros.append((a, b))
+    return quadros
+
+
+def filtros_de_corte(taxa, tamanho, desentrelacar, quadros=None):
+    """Grafo linear (sem split): memoria constante em qualquer duracao.
+
+    - fps com start_time=0: grade de quadros fixa a partir do inicio do arquivo;
+    - scale+pad com eval=frame: tamanho fixo mesmo se a resolucao mudar no meio;
+    - aresample async: preenche buracos do audio e alinha o inicio em 0;
+    - asetnsamples = 1 quadro de video: video e audio selecionados nos mesmos instantes."""
+    largura, altura = tamanho
+    video = f"[0:v:0]{'yadif,' if desentrelacar else ''}fps={taxa}:start_time=0"
+    audio = f"aresample={TAXA_AUDIO}:async=1:first_pts=0"
+    if quadros:
+        meio = 0.5 / taxa
+        selecao = "+".join(f"gte(t,{a / taxa - meio:.6f})*lt(t,{b / taxa - meio:.6f})" for a, b in quadros)
+        video += f",select='{selecao}',setpts=N/({taxa}*TB)"
+        audio += f",asetnsamples=n={TAXA_AUDIO // taxa}:p=0,aselect='{selecao}',asetpts=N/SR/TB"
+    video += (f",scale={largura}:{altura}:force_original_aspect_ratio=decrease:force_divisible_by=2:eval=frame"
+              f",pad={largura}:{altura}:(ow-iw)/2:(oh-ih)/2:eval=frame,setsar=1,format=yuv420p[v]")
+    return video, audio
+
+
+def comando_conversao(video, info, roteiro, taxa, faixa, destino, chaves):
     comando = [
-        "ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", str(video),
-        "-/filter_complex", str(roteiro), "-map", "[v]",
+        "ffmpeg", "-hide_banner", "-nostdin", "-y",
+        # Sem isto, uma troca de resolucao reinicia os filtros e o ffmpeg termina "sem erro"
+        # no meio do video (foi o que cortou a aula em 40% do tamanho).
+        "-reinit_filter", "0",
+        "-i", video, "-/filter_complex", roteiro, "-map", "[v]",
         "-c:v", "libx264", "-preset", video_tools.X264_PRESET, "-crf", str(video_tools.X264_CRF),
-        "-profile:v", "high", "-pix_fmt", "yuv420p", "-fps_mode", "cfr",
-        "-force_key_frames", f"expr:gte(t,n_forced*{video_tools.KEYFRAME_SECONDS})",
+        "-profile:v", "high", "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-r", str(taxa),
+        "-force_key_frames", chaves,
     ]
-    if tem_audio:
+    if info.audio_streams:
         comando += ["-map", "[a]", "-c:a", "aac", "-b:a", video_tools.AAC_BITRATE,
                     "-ac", str(min(info.channels or 2, 2))]
-    comando += ["-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4", str(destino)]
+    return comando + ["-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4", destino]
+
+
+def _escrever_roteiro(roteiro, info, faixa, video_f, audio_f):
+    grafo = video_f + (f";\n[0:a:{faixa}]{audio_f}[a]" if info.audio_streams else "")
+    roteiro.write_text(grafo, encoding="utf-8")
+    log.debug("grafo de filtros (%s):\n%s", roteiro.name, grafo)
+
+
+def cortar_convertendo(video, info, relatorio, quadros, taxa, tamanho, faixa, destino):
+    """Reconverte so os trechos mantidos, numa passada pelo arquivo inteiro."""
+    roteiro = destino.with_name(destino.name + ".filtro.txt")
+    video_f, audio_f = filtros_de_corte(taxa, tamanho, "yadif" in relatorio.video_filters, quadros)
+    _escrever_roteiro(roteiro, info, faixa, video_f, audio_f)
+    chaves = f"expr:gte(t,n_forced*{video_tools.KEYFRAME_SECONDS})"
+    final = sum(b - a for a, b in quadros) / taxa
     try:
-        video_tools.run_ffmpeg(comando, duracao_final, "convertendo")
+        executar_ffmpeg(comando_conversao(video, info, roteiro, taxa, faixa, destino, chaves), final, "convertendo")
     finally:
         roteiro.unlink(missing_ok=True)
+
+
+def cortar_normalizando(video, info, relatorio, quadros, taxa, tamanho, faixa, destino, duracao):
+    """Plano B: converte o video inteiro (como uma conversao previa feita a mao), com keyframes
+    exatamente no inicio de cada trecho mantido, e depois corta sem perda nesses keyframes."""
+    normal = destino.with_name(destino.name + ".normalizado.mp4")
+    roteiro = destino.with_name(destino.name + ".filtro.txt")
+    video_f, audio_f = filtros_de_corte(taxa, tamanho, "yadif" in relatorio.video_filters)
+    _escrever_roteiro(roteiro, info, faixa, video_f, audio_f)
+    marcas = "".join(f"+eq(n,{a})" for a, _ in quadros if a > 0)
+    chaves = f"expr:gte(t,n_forced*{video_tools.KEYFRAME_SECONDS}){marcas}"
+    try:
+        executar_ffmpeg(comando_conversao(video, info, roteiro, taxa, faixa, normal, chaves), duracao,
+                        "plano B: convertendo tudo")
+        conferir_resultado(normal, duracao, max(2.0, duracao * 0.002))
+        print("  cortando sem perda nos keyframes marcados...", flush=True)
+        # Termina meio quadro antes de b: o -t do ffmpeg incluiria o quadro b (ja e do corte).
+        cortar_copiando(normal, [(a / taxa, (b - 0.5) / taxa) for a, b in quadros], 0, destino)
+    finally:
+        roteiro.unlink(missing_ok=True)
+        normal.unlink(missing_ok=True)
 
 
 def conferir_resultado(caminho, esperado, folga):
@@ -1140,15 +1625,40 @@ def conferir_resultado(caminho, esperado, folga):
     resultado = video_tools.probe(caminho)
     if resultado is None:
         raise RuntimeError("o resultado nao pode ser lido")
+    faixas = duracoes_faixas(caminho)
+    log.info("conferencia de %s: duracao %s (esperada %s, folga %.1f s); faixas %s", caminho.name,
+             fmt_tempo(resultado.duration), fmt_tempo(esperado), folga,
+             {tipo: fmt_tempo(valor) for tipo, valor in faixas.items()})
     if abs(resultado.duration - esperado) > folga:
         raise RuntimeError(
             f"duracao do resultado ({fmt_tempo(resultado.duration)}) nao bate com a esperada ({fmt_tempo(esperado)})"
         )
-    faixas = duracoes_faixas(caminho)
     if "video" in faixas and "audio" in faixas and abs(faixas["video"] - faixas["audio"]) > folga:
         raise RuntimeError(
             f"video ({fmt_tempo(faixas['video'])}) e audio ({fmt_tempo(faixas['audio'])}) com duracoes diferentes"
         )
+
+
+def limpar_temporarios(pasta, video):
+    """Apaga sobras de cortes interrompidos (ffmpeg morto, falta de energia, Ctrl+C...)."""
+    padroes = [f".{video.stem}.cortando", f"..{video.stem}.cortando"]  # o 2o: nome da versao anterior
+    for padrao in padroes:
+        for sobra in pasta.glob(glob.escape(padrao) + "*"):
+            if sobra.is_file():
+                tamanho = sobra.stat().st_size
+                sobra.unlink(missing_ok=True)
+                log.info("temporario removido: %s (%.0f MB)", sobra.name, tamanho / 1024 ** 2)
+
+
+def conferir_espaco(pasta, necessario, automatico):
+    livre = shutil.disk_usage(pasta).free
+    log.info("espaco livre em %s: %.1f GB; estimativa necessaria %.1f GB", pasta, livre / 1024 ** 3,
+             necessario / 1024 ** 3)
+    if livre >= necessario:
+        return True
+    print(f"[aviso] so ha {livre / 1024 ** 3:.1f} GB livres em {pasta}; o corte pode precisar de "
+          f"~{necessario / 1024 ** 3:.1f} GB (resultado + temporarios).")
+    return automatico or sim_nao("Continuar mesmo assim?")
 
 
 def guardar_original(video, lista):
@@ -1163,6 +1673,7 @@ def guardar_original(video, lista):
     shutil.move(str(video), str(destino))
     if lista.exists():
         shutil.move(str(lista), str(arquivo_cortes(destino)))
+    log.info("original movido para %s", destino)
     return destino
 
 
@@ -1180,6 +1691,8 @@ def cortar(args):
     if info is None:
         sys.exit("Nao foi possivel ler o video.")
     duracao = info.duration
+    log.info("video %s: %s; analise: %s", video.name, video_tools.summary_line(info),
+             video_tools.describe(relatorio) or "nada a corrigir")
     _, trechos = ler_cortes(lista, duracao)
 
     revisar_restantes = [t for t in trechos if t.acao == "REVISAR"]
@@ -1193,17 +1706,29 @@ def cortar(args):
     if not cortes:
         print("Nenhum trecho marcado como CORTAR. Nada a fazer.")
         return
-    mantidos = trechos_mantidos(cortes, duracao)
+    diag = diagnosticar(video)
+    fim_util = diag.fim_util()
+    limite = min(duracao, fim_util) if fim_util else duracao
+    if limite < duracao - 0.5:
+        log.info("corte limitado a %s (fim comum de video e audio; duracao total %s)",
+                 fmt_tempo(limite), fmt_tempo(duracao))
+    mantidos = trechos_mantidos(cortes, limite)
     exato = sum(fim - inicio for inicio, fim in mantidos)
     faixa = (args.faixa - 1) if args.faixa else 0
+    log.info("cortes: %s", [(fmt_tempo(inicio), fmt_tempo(fim)) for inicio, fim in cortes])
+    log.info("mantidos: %s (total %s)", [(fmt_tempo(inicio), fmt_tempo(fim)) for inicio, fim in mantidos],
+             fmt_tempo(exato))
 
-    modo, motivo = escolher_modo(relatorio, args.modo)
+    modo, motivo = escolher_modo(relatorio, args.modo, diag)
+    taxa, tamanho = parametros_de_corte(info, diag)
+    quadros = quadros_mantidos(mantidos, taxa)
+    log.info("modo %s (%s); saida convertida: %dx%d a %d fps", modo, motivo, *tamanho, taxa)
     plano = None
     if modo == "copia":
         plano, perdidos = planejar_copia(mantidos, keyframes_video(video))
         final = sum(fim - inicio for inicio, fim in plano)
     else:
-        final = exato
+        final = sum(b - a for a, b in quadros) / taxa
 
     saida_dir = Path(args.saida) if args.saida else video.parent
     saida = saida_dir / f"{video.stem}.mp4"
@@ -1217,9 +1742,13 @@ def cortar(args):
                   "(nunca fala). Para corte exato: --modo converter.")
         if perdidos:
             print(f"  [aviso] {perdidos} pausa(s) curtas demais para cortar sem reconverter ficam inteiras.")
-    else:
+    elif modo == "converter":
         print(f"Modo converter ({motivo}): H.264 preset {video_tools.X264_PRESET}, "
-              f"CRF {video_tools.X264_CRF}, AAC. Demora, com progresso na tela.")
+              f"CRF {video_tools.X264_CRF}, AAC, {tamanho[0]}x{tamanho[1]} a {taxa} fps.")
+        print("  Uma passada pelo arquivo inteiro: nos trechos removidos o video so e lido, "
+              "e o progresso pode parar por alguns instantes.")
+    else:
+        print(f"Modo normalizar ({motivo}): converte o video inteiro e corta sem perda depois (mais demorado).")
     print(f"Editado:  {saida}")
     print(f"Original: vai para {video.parent / PASTA_ORIGINAIS}/ junto com a lista de cortes.")
     if saida.exists() and saida.resolve() != video.resolve() and not args.sim:
@@ -1229,6 +1758,13 @@ def cortar(args):
         return
 
     saida_dir.mkdir(parents=True, exist_ok=True)
+    proporcao = final / duracao if duracao else 1
+    necessario = info.size * proporcao * (2.2 if modo == "copia" else 1.5)
+    if modo != "copia":
+        necessario += info.size * 1.5  # se o plano B for preciso: o video inteiro convertido
+    if not conferir_espaco(saida_dir, necessario, args.sim):
+        return
+    limpar_temporarios(saida_dir, video)
     temporario = saida_dir / f".{video.stem}.cortando.mp4"
     try:
         if modo == "copia":
@@ -1236,29 +1772,44 @@ def cortar(args):
                 cortar_copiando(video, plano, faixa, temporario)
                 conferir_resultado(temporario, final, max(1.0, 0.3 * len(plano)))
             except RuntimeError as erro:
+                log.error("corte por copia falhou: %s", erro)
                 print(f"  [aviso] o corte sem reconverter falhou ({erro}).")
                 print("  Fazendo pelo modo converter.")
-                modo, final = "converter", exato
-                temporario.unlink(missing_ok=True)
+                modo, final = "converter", sum(b - a for a, b in quadros) / taxa
+                limpar_temporarios(saida_dir, video)
         if modo == "converter":
-            cortar_convertendo(video, info, relatorio, mantidos, faixa, temporario, exato)
-            conferir_resultado(temporario, exato, max(2.0, exato * 0.002))
+            try:
+                cortar_convertendo(video, info, relatorio, quadros, taxa, tamanho, faixa, temporario)
+                conferir_resultado(temporario, final, max(2.0, final * 0.002))
+            except RuntimeError as erro:
+                log.error("conversao direta falhou: %s", erro)
+                print(f"  [aviso] a conversao direta falhou: {erro}")
+                print("  Plano B: converter o video inteiro numa passada e cortar sem perda depois "
+                      "(mais demorado, mas e o caminho mais simples para o ffmpeg).")
+                limpar_temporarios(saida_dir, video)
+                modo = "normalizar"
+        if modo == "normalizar":
+            total = round(limite * taxa) / taxa
+            cortar_normalizando(video, info, relatorio, quadros, taxa, tamanho, faixa, temporario, total)
+            conferir_resultado(temporario, final, max(2.0, final * 0.002) + 0.05 * len(quadros))
         # Tudo certo: original para orig/ e o editado no lugar (ou em --saida).
         guardado = guardar_original(video, lista)
         os.replace(temporario, saida)
+        log.info("editado salvo em %s", saida)
     except RuntimeError as erro:
+        log.error("corte nao concluido: %s", erro)
         sys.exit(f"[erro] {erro}. O original nao foi alterado.")
     finally:
-        temporario.unlink(missing_ok=True)
+        limpar_temporarios(saida_dir, video)
 
-    tamanho = saida.stat().st_size
+    tamanho_saida = saida.stat().st_size
     original = guardado.stat().st_size
-    print(f"[ok] {saida} ({fmt_duracao(final)}, {tamanho / 1024 ** 2:.0f} MB; "
+    print(f"[ok] {saida} ({fmt_duracao(final)}, {tamanho_saida / 1024 ** 2:.0f} MB; "
           f"original {original / 1024 ** 2:.0f} MB)")
     print(f"     Original e lista de cortes em {guardado.parent}/")
-    if modo == "converter" and tamanho > original * final / duracao * 1.1:
+    if modo != "copia" and tamanho_saida > original * final / duracao * 1.1:
         print("  [aviso] a conversao ficou maior que o original (proporcionalmente).")
-    if tamanho > 2000 * 1024 ** 2:
+    if tamanho_saida > 2000 * 1024 ** 2:
         print("Acima de 2000 MB: o ttm.py vai dividir em partes (PART1, PART2...) na hora de enviar.")
 
 
@@ -1314,10 +1865,11 @@ def main():
     p = comandos.add_parser("cortar", help="Gera o video sem os trechos CORTAR.")
     p.add_argument("alvo", help="Video ou o .cortes.txt dele.")
     p.add_argument("--saida", help="Pasta do editado (padrao: o lugar do original, que vai para orig/).")
-    p.add_argument("--modo", choices=["auto", "copia", "converter"], default="auto",
+    p.add_argument("--modo", choices=["auto", "copia", "converter", "normalizar"], default="auto",
                    help="auto: corta sem reconverter se o video ja for H.264/AAC, senao converte; "
                         "copia: sempre sem reconverter (corte no keyframe); converter: sempre reconverte "
-                        "(corte exato).")
+                        "(corte exato, uma passada); normalizar: converte o video inteiro e depois corta "
+                        "sem perda (o plano B automatico, mais demorado).")
     p.add_argument("--faixa", type=int, default=None, help="Faixa de audio do resultado (padrao 1).")
     p.add_argument("--crf", type=int, default=video_tools.X264_CRF, choices=range(15, 36), metavar="N",
                    help=f"Qualidade H.264 no modo converter (padrao {video_tools.X264_CRF}).")
@@ -1327,12 +1879,35 @@ def main():
     p.set_defaults(func=cortar)
 
     args = parser.parse_args()
+    caminho_log = iniciar_log()
+    inicio = time.monotonic()
+    codigo = 0
     try:
+        registrar_ambiente(args)
         args.func(args)
     except (KeyboardInterrupt, EOFError):
         # Ctrl+C ou Ctrl+D: o que ja foi decidido no revisar esta salvo.
+        log.warning("interrompido pelo usuario (Ctrl+C/Ctrl+D)")
         print("\nInterrompido.")
-        sys.exit(130)
+        codigo = 130
+    except SystemExit as saida:
+        if isinstance(saida.code, str):
+            log.error("encerrado: %s", saida.code)
+            print(saida.code, file=sys.stderr)
+            codigo = 1
+        else:
+            codigo = saida.code or 0
+    except Exception:  # erro inesperado: vai inteiro para o log
+        log.exception("erro inesperado")
+        print("\n[erro inesperado] o script parou; os detalhes estao no log.", file=sys.stderr)
+        codigo = 1
+    finally:
+        log.info("fim: codigo %s em %.0f s; avisos/erros registrados: %d",
+                 codigo, time.monotonic() - inicio, ESTADO_LOG["problemas"])
+        logging.shutdown()
+    if caminho_log and (codigo or ESTADO_LOG["problemas"]):
+        print(f"Log desta execucao (para diagnostico): {caminho_log}", file=sys.stderr)
+    sys.exit(codigo)
 
 
 if __name__ == "__main__":

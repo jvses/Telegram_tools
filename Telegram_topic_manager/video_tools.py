@@ -14,6 +14,7 @@ Usa os programas ffmpeg e ffprobe do sistema (nao ha pacote Python a instalar).
 
 import dataclasses
 import json
+import logging
 import math
 import shlex
 import shutil
@@ -23,6 +24,11 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+
+# Mensagens para diagnostico. So aparecem se quem importa configurar o logging
+# (o tratamento_video/cortar_silencio.py grava em logs/; o ttm.py nao grava nada).
+log = logging.getLogger("video_tools")
+log.addHandler(logging.NullHandler())
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -154,10 +160,12 @@ def probe(path):
         text=True,
     )
     if result.returncode != 0:
+        log.warning("ffprobe falhou (codigo %s) em %s: %s", result.returncode, path, result.stderr.strip()[-500:])
         return None
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
+        log.warning("ffprobe devolveu JSON invalido para %s", path)
         return None
 
     fmt = data.get("format", {})
@@ -171,6 +179,7 @@ def probe(path):
         None,
     )
     if not video:
+        log.warning("%s nao tem faixa de video", path)
         return None
     audios = [stream for stream in streams if stream.get("codec_type") == "audio"]
     audio = audios[0] if audios else {}
@@ -199,6 +208,7 @@ def probe(path):
     if not info.duration:
         # Gravacoes de navegador (WebM do MediaRecorder) nao gravam a duracao no cabecalho.
         info.duration = scan_duration(path)
+        log.info("%s: sem duracao no cabecalho; medida lendo o arquivo: %.3f s", path.name, info.duration)
     if not info.vbitrate and info.duration:
         # MKV/WebM nao informam o bitrate por faixa: estima pelo arquivo inteiro.
         info.vbitrate = int(info.size * 8 / info.duration)
@@ -593,6 +603,7 @@ def run_ffmpeg(args, duration, label):
 def _run_ffmpeg(args, duration, label):
     args = list(args)
     args[1:1] = ["-progress", "pipe:1", "-nostats", "-loglevel", "error"]
+    log.info("ffmpeg [%s]: %s", label, shlex.join(str(arg) for arg in args))
     started = time.monotonic()
     process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
@@ -617,7 +628,9 @@ def _run_ffmpeg(args, duration, label):
         process.wait()
         raise
     print()
+    log.info("ffmpeg [%s] terminou com codigo %s em %.0f s", label, process.returncode, time.monotonic() - started)
     if process.returncode != 0:
+        log.error("ffmpeg [%s] stderr: %s", label, stderr.strip()[-1500:])
         raise RuntimeError(f"ffmpeg falhou: {stderr.strip()[-500:] or process.returncode}")
 
 

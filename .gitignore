@@ -22,6 +22,8 @@ originais/
 *.cortes.txt.tmp
 .cortar_silencio.json
 orig/
+# logs de execucao do cortar_silencio.py (caminhos e nomes dos seus videos)
+tratamento_video/logs/
 editados/
 .*.parte[0-9]*.mp4
 .*.partes.txt

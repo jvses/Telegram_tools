@@ -103,18 +103,50 @@ Com `--saida PASTA`, o editado vai para outro lugar, por exemplo direto para a p
 
 | Modo | Quando o `auto` escolhe | Como corta |
 |---|---|---|
-| `copia` | O vídeo já é H.264 + AAC/MP3 (MP4, ou MKV com esses codecs) e não precisa de mais nada. | `-c copy`: **mesma qualidade e tamanho proporcional ao original**, leva segundos. Cada trecho mantido começa no keyframe anterior (de 2 em 2 a 10 em 10 s, conforme a gravação), então sobram alguns segundos de cada pausa, nunca fala. |
-| `converter` | WebM, VP8/VP9, Opus, HEVC, 10 bits, bitrate alto, acima de 1080p… | Reconverte com os parâmetros do `ttm.py` (H.264 preset `fast`, CRF 23, AAC, taxa constante). Corte exato no quadro, mas demora. |
+| `copia` | O vídeo já é H.264 + AAC/MP3 (MP4, ou MKV com esses codecs), não precisa de mais nada e a resolução não muda no meio. | `-c copy`: **mesma qualidade e tamanho proporcional ao original**, leva segundos. Cada trecho mantido começa no keyframe anterior (de 2 em 2 a 10 em 10 s, conforme a gravação), então sobram alguns segundos de cada pausa, nunca fala. |
+| `converter` | WebM, VP8/VP9, Opus, HEVC, 10 bits, bitrate alto, acima de 1080p, resolução que muda… | Reconverte só os trechos mantidos, numa passada pelo arquivo, com os parâmetros do `ttm.py` (H.264 preset `fast`, CRF 23, AAC, taxa constante). Corte exato no quadro. |
+| `normalizar` | Nunca: é o **plano B automático** quando a conversão direta falha na conferência. Também pode ser pedido. | Converte o vídeo inteiro (como uma conversão prévia feita à mão), com keyframes exatamente nos pontos de corte, e corta sem perda nesses keyframes. Mais demorado: converte também o que sai. |
 
 - Use `--modo converter` para forçar o corte exato num MP4, ou `--modo copia` para nunca reconverter.
 - Antes de começar, o script mostra o modo, o motivo e quanto vai ser removido. No modo cópia, mostra também quanto de pausa sobra por causa dos keyframes.
-- Ao terminar, confere a duração e se áudio e vídeo têm o mesmo comprimento. Se o corte por cópia falhar nessa conferência, o script refaz pelo modo converter.
-- Nos testes com taxa de quadros variável e B-frames, a sincronia ficou em 1 quadro nos dois modos.
+- Ao terminar, confere a duração e se áudio e vídeo têm o mesmo comprimento. Se a conferência falhar, ele não para: cópia que falha vira conversão, e conversão que falha vira o plano B. O original só vai para `orig/` quando um resultado passa na conferência.
+- No modo converter, nos trechos removidos o vídeo só é lido, sem codificar; a barra de progresso pode parar alguns instantes nesses pontos.
+- Antes de cortar, o script confere o espaço livre na pasta de saída e apaga sobras de cortes interrompidos (`.<nome>.cortando…`), por exemplo de quando o processo foi morto ou faltou energia.
+- Nos testes com taxa de quadros variável, B-frames e troca de resolução, a sincronia ficou em 1 quadro nos três modos.
 - Pausas ainda em `REVISAR` ficam no vídeo, e o script avisa antes.
 - Se o resultado passar de 2000 MB, o `ttm.py` divide em PART1, PART2… no envio.
 - Rodar `cortar` de novo no editado não corta duas vezes: a lista de cortes foi para `orig/`.
 
 Os tempos de capítulos que você escrever depois devem usar o vídeo **editado**.
+
+### Gravações do navegador (Chrome, Meet, extensões de captura)
+
+Gravações feitas pelo navegador (MediaRecorder) são WebM ou MKV **sem índice e sem duração no cabeçalho** (`Duration: N/A` no ffmpeg), com taxa de quadros variável e, muitas vezes, **com a resolução mudando no meio**. Isso acontece quando você troca a janela ou a tela compartilhada, ou redimensiona a janela.
+
+**Não é preciso converter o vídeo antes.** O script lida com esses arquivos direto:
+
+- A duração é medida lendo o arquivo, e o ffmpeg consegue pular para qualquer ponto mesmo sem índice: o `detectar` e as fotos do `revisar` funcionam normalmente.
+- O `detectar` e o `cortar` fazem um **diagnóstico do arquivo** (cerca de 20 s numa aula de 3 h) e avisam se a resolução muda, se o tempo do vídeo volta para trás, se há buracos no áudio ou se vídeo e áudio terminam em tempos diferentes. Os avisos ficam no cabeçalho da lista de cortes (`# arquivo: ...`) e no log.
+- O corte usa um tamanho de quadro fixo (o maior que aparece na gravação) e coloca faixas pretas nos trechos menores, em vez de esticar a imagem.
+
+O que causava o erro *"duracao do resultado (0:40:59) nao bate com a esperada (1:41:42)"*: a versão anterior do modo converter montava um filtro com uma cópia do vídeo por trecho (`split` + `trim` + `concat`).
+
+1. Numa troca de resolução, o ffmpeg reinicia os filtros e **termina sem erro no meio do vídeo**. Reproduzido aqui com um arquivo de teste: 100 s de 275 s.
+2. Esse filtro também **acumulava quadros na memória**: 3 GB em poucos segundos com um vídeo 1080p.
+
+A conversão prévia que você fazia à mão funcionava porque uma conversão simples, sem cortes, não sofre com nenhum dos dois problemas. A versão atual corta numa passada só, com memória constante (cerca de 350 MB) e sem reiniciar os filtros (`-reinit_filter 0`). Se mesmo assim algo der errado, o plano B faz automaticamente o que você fazia à mão.
+
+### Logs
+
+Cada execução grava um arquivo em `tratamento_video/logs/log_AAAA-MM-DD_HH-MM-SS.txt`, ao lado do script. Ele tem:
+
+- ambiente: versão do script (git), Python, sistema, memória, versões do ffmpeg/ffprobe e o comando executado com as opções;
+- tudo o que apareceu na tela e cada resposta dada (perguntas, decisões do `revisar`, ajustes de tempo, player usado);
+- o diagnóstico do arquivo e, no `detectar`, as medidas de volume e de tela de cada pausa;
+- cada comando do ffmpeg/ffprobe com o tempo, o grafo de filtros, o progresso a cada minuto, os avisos do ffmpeg agrupados, o pico de memória e a conferência do resultado;
+- erros inesperados com o traceback completo.
+
+Quando algo dá errado (ou há avisos), o caminho do log aparece no fim da execução. Para pedir ajuda, envie esse arquivo. Ele contém nomes e caminhos dos seus vídeos, mas nenhum trecho de áudio ou imagem. Os 100 logs mais recentes são mantidos, e a pasta não vai para o Git.
 
 ### Problemas do `detectar_silencio.py` antigo e como foram resolvidos
 
